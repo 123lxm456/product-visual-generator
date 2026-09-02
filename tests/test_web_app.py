@@ -305,7 +305,14 @@ class WebAppTests(unittest.TestCase):
         self.assertIn('id="mobileBalanceBadge"', response.text)
         self.assertEqual(response.text.count("data-logout"), 2)
         self.assertIn("长按下方原图", response.text)
-        self.assertIn('/app.js?v=', response.text)
+        self.assertIn('/app.js?v=20260902-1', response.text)
+        self.assertIn('/app.css?v=20260902-1', response.text)
+        self.assertIn('for="fileInput"', response.text)
+        self.assertIn('id="fileInput" type="file" accept="image/jpeg,image/png,image/webp" hidden', response.text)
+        self.assertIn('data-balance-ready="true"', response.text)
+        self.assertIn('data-remaining-uses="', response.text)
+        self.assertIn('id="rechargeOptions"', response.text)
+        self.assertIn('href="/pay?return_to=%2Fapp"', response.text)
 
         script = self.client.get("/app.js").text
         self.assertIn("navigator.canShare", script)
@@ -313,6 +320,17 @@ class WebAppTests(unittest.TestCase):
         self.assertIn("openSaveDialog", script)
         self.assertIn("isMobileSaveContext", script)
         self.assertIn("hasAvailableUse", script)
+        picker_handler = script.split('dropZone.addEventListener("click",', 1)[1].split("fileInput.addEventListener", 1)[0]
+        self.assertIn("canSelectImageNow()", picker_handler)
+        self.assertNotIn("await hasAvailableUse()", picker_handler)
+        self.assertIn("pickerOpening", picker_handler)
+        balance_check = script.split("async function hasAvailableUse()", 1)[1].split("function canSelectImageNow", 1)[0]
+        self.assertIn("await initializeSession()", balance_check)
+        self.assertNotIn('fetch("/api/account"', balance_check)
+        self.assertIn("if (sessionRequest) return sessionRequest", script)
+        self.assertIn('document.body.dataset.balanceReady === "true"', script)
+        self.assertIn("renderRechargePackages(data.packages)", script)
+        self.assertIn("/pay?package=${encodeURIComponent(item.id)}&return_to=%2Fapp", script)
         self.assertIn("requestedJobId", script)
         stylesheet = self.client.get("/app.css").text
         self.assertIn(".mobile-account-actions", stylesheet)
@@ -325,6 +343,12 @@ class WebAppTests(unittest.TestCase):
         self.assertIn("充值记录", profile.text)
         self.assertIn("消费记录", profile.text)
         self.assertIn("取消排队", profile.text)
+        self.assertIn("async function loadSummary()", profile.text)
+        self.assertIn("fetch('/api/session'", profile.text)
+        self.assertIn("async function loadHistory(force=false)", profile.text)
+        self.assertIn("loadSummary().then(()=>requestAnimationFrame", profile.text)
+        self.assertIn("if(event.persisted)refresh(true)", profile.text)
+        self.assertIn("payment-navigation-start", profile.text)
 
     def test_unauthenticated_root_shows_login_page(self) -> None:
         unauthenticated = httpx.Client(base_url=self.base_url, timeout=5, trust_env=False)
@@ -375,10 +399,14 @@ class WebAppTests(unittest.TestCase):
             self.assertEqual(unauthenticated.get("/api/session").status_code, 401)
             self.assertEqual(unauthenticated.get("/api/jobs/not-owned").status_code, 401)
             self.assertEqual(unauthenticated.post("/api/payment/authorization").status_code, 401)
-            for path in ("/app", "/profile", "/pay"):
+            for path in ("/app", "/profile"):
                 page = unauthenticated.get(path)
                 self.assertEqual(page.status_code, 303)
                 self.assertTrue(page.headers["location"].startswith("/?next="))
+            payment_shell = unauthenticated.get("/pay")
+            self.assertEqual(payment_shell.status_code, 200)
+            self.assertIn("正在读取账户信息", payment_shell.text)
+            self.assertEqual(unauthenticated.get("/api/payment/status").status_code, 401)
         finally:
             unauthenticated.close()
 
@@ -433,16 +461,23 @@ class WebAppTests(unittest.TestCase):
         self.assertEqual(first.json()["openid_masked"], "***id-a")
         self.assertEqual(first.headers["cache-control"], "no-store")
         self.assertFalse(first.json()["payment_required"])
+        self.assertEqual(first.json()["base_price_cent"], 600)
+        self.assertEqual(first.json()["packages"][0]["display_price"], "6")
 
         payment = self.client.get("/api/payment/status")
         self.assertEqual(payment.status_code, 200)
         self.assertTrue(payment.json()["paid"])
         self.assertEqual(
             [(item["id"], item["uses"], item["amount_cent"]) for item in payment.json()["packages"]],
-            [("trial_1", 1, 1), ("small_5", 5, 2900), ("standard_10", 10, 5600),
+            [("trial_1", 1, 600), ("small_5", 5, 2900), ("standard_10", 10, 5600),
              ("premium_20", 20, 10600), ("business_50", 50, 25000),
              ("enterprise_100", 100, 47500)],
         )
+        self.assertEqual(PAYMENT_PACKAGES[0]["display_price"], "6")
+        self.assertEqual(payment.json()["base_price_cent"], 600)
+        self.assertTrue(payment.json()["authorization"])
+        self.assertGreater(payment.json()["authorization_expires_at"], int(time.time()))
+        self.assertIn("auth;dur=", payment.headers["server-timing"])
 
         authorization = self.client.post("/api/payment/authorization")
         self.assertEqual(authorization.status_code, 200)
@@ -458,12 +493,52 @@ class WebAppTests(unittest.TestCase):
         self.assertIn('fetch("/api/session", { cache: "no-store", credentials: "same-origin" })', script)
         payment_page = self.client.get("/pay").text
         self.assertIn("/api/payment/authorization", payment_page)
-        self.assertIn("authorization:authorizationData.authorization", payment_page)
+        self.assertIn("authorization:paymentToken", payment_page)
         self.assertIn("package_id:packageId", payment_page)
         self.assertNotIn("amount_cent:selected", payment_page)
+        self.assertNotIn("fetch('/api/account'", payment_page)
+        self.assertIn("/api/payment/orders/${encodeURIComponent(orderNo)}", payment_page)
+        self.assertIn("if(!selected||creatingOrder)return", payment_page)
+        self.assertIn("X-Payment-Request-Id", payment_page)
         self.assertIn("function clearQr(){qr.classList.remove('visible');qrImage.removeAttribute('src')}", payment_page)
-        self.assertIn("const packageChanged=selected!==''&&selected!==item.id", payment_page)
+        self.assertIn("packageChanged=selected!==''&&selected!==item.id", payment_page)
         self.assertIn("if(attempt!==paymentAttempt)return", payment_page)
+        self.assertIn("function fetchDeadline(", payment_page)
+        self.assertIn("await new Promise(requestAnimationFrame)", payment_page)
+        self.assertIn("click_visible_feedback", payment_page)
+        self.assertIn("retryRequest?.packageId===packageId", payment_page)
+        self.assertIn("recharge_click_to_page_visible", payment_page)
+        self.assertIn("微信支付组件未就绪", payment_page)
+
+        payment_handler = (ROOT / "pay.php").read_text(encoding="utf-8")
+        payment_callback = (ROOT / "notify/wxpay.php").read_text(encoding="utf-8")
+        payment_bootstrap = (ROOT / "payment_bootstrap.php").read_text(encoding="utf-8")
+        self.assertIn("$amount = (int)$selectedPackage['amount_cent'];", payment_handler)
+        self.assertIn("client_request_id", payment_handler)
+        self.assertIn("payment_payload", payment_handler)
+        self.assertIn("payment_timing_mark('wechat_api')", payment_handler)
+        self.assertIn("payment_timing_metric('wx_dns'", payment_handler)
+        self.assertIn("payment_timing_metric('wx_tls'", payment_handler)
+        self.assertIn("payment_timing_mark('db_order_insert')", payment_handler)
+        self.assertIn("(int)$currentPackage['amount_cent'] !== $paidAmount", payment_callback)
+        self.assertIn("'connect_timeout'", payment_bootstrap)
+        self.assertIn("'timeout'", payment_bootstrap)
+
+    def test_payment_order_poll_is_lightweight_and_user_scoped(self) -> None:
+        database_path = Path(self.temporary.name) / "app.db"
+        with sqlite3.connect(database_path) as connection:
+            openid = connection.execute("SELECT openid FROM users WHERE id = 1").fetchone()[0]
+            connection.execute(
+                "INSERT INTO pay_order(order_id, openid, total_fee, package_id, credits, "
+                "order_status, pay_status) VALUES (?, ?, 600, 'trial_1', 1, 'pending', 0)",
+                ("LB20260901000000POLL01", openid),
+            )
+            connection.commit()
+        response = self.client.get("/api/payment/orders/LB20260901000000POLL01")
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(response.json()["paid"])
+        self.assertIn("auth;dur=", response.headers["server-timing"])
+        self.assertEqual(self.client.get("/api/payment/orders/not-owned").status_code, 400)
 
     def test_frontend_restores_only_current_tab_job(self) -> None:
         response = self.client.get("/app.js")
@@ -608,6 +683,8 @@ class WebAppTests(unittest.TestCase):
 
         account = self.client.get("/api/account")
         self.assertEqual(account.status_code, 200)
+        self.assertIn("account_db;dur=", account.headers["server-timing"])
+        self.assertIn("history_scan;dur=", account.headers["server-timing"])
         self.assertEqual(account.json()["user"]["openid_masked"], "***id-a")
         self.assertTrue(any(item["job_id"] == job_id for item in account.json()["generation_records"]))
         history_item = next(item for item in account.json()["generation_records"] if item["job_id"] == job_id)
@@ -847,7 +924,8 @@ class PaymentModelTests(unittest.TestCase):
                 order_columns = {row[1] for row in connection.execute("PRAGMA table_info(pay_order)")}
                 self.assertIn("session_token_hash", order_columns)
                 self.assertIn("order_status", order_columns)
-                self.assertTrue({"package_id", "package_name", "credits"} <= order_columns)
+                self.assertTrue({"package_id", "package_name", "credits", "client_request_id",
+                                 "payment_mode", "payment_payload"} <= order_columns)
             finally:
                 connection.close()
 
@@ -928,13 +1006,48 @@ class PaymentModelTests(unittest.TestCase):
             charge = store.account_summary(user.openid)["consumption_records"][0]
             self.assertEqual(charge["amount_cent"], 580)
 
+    def test_single_use_package_charges_six_yuan_end_to_end(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            store = AuthStore(DatabaseConfig(driver="sqlite", sqlite_path=Path(temporary) / "payment.db"))
+            user = store.find_or_create_user("single-use-openid")
+            token = store.create_session(user.id)
+            with store.connect() as connection:
+                connection.execute(
+                    "INSERT INTO pay_order(order_id, openid, total_fee, package_id, package_name, credits, "
+                    "order_status, pay_status, pay_time) VALUES (?, ?, 600, 'trial_1', '单次服务', 1, "
+                    "'paid', 1, CURRENT_TIMESTAMP)",
+                    ("single-use-order", user.openid),
+                )
+                connection.execute(
+                    "UPDATE wx_user SET balance_cent = 600, use_credits = 1, pay_status = 1 WHERE openid = ?",
+                    (user.openid,),
+                )
+                connection.execute(
+                    "INSERT INTO credit_lot(order_id, openid, package_id, total_uses, remaining_uses, "
+                    "amount_cent, remaining_amount_cent, created_at) VALUES (?, ?, ?, 1, 1, 600, 600, CURRENT_TIMESTAMP)",
+                    ("single-use-order", user.openid, "trial_1"),
+                )
+                connection.commit()
+            self.assertTrue(store.reserve_generation(user.openid, "single-use-job"))
+            self.assertTrue(store.finalize_generation("single-use-job", success=True))
+            refreshed = store.user_for_token(token)
+            self.assertEqual((refreshed.remaining_uses, refreshed.balance_cent), (0, 0))
+            charge = store.account_summary(user.openid)["consumption_records"][0]
+            self.assertEqual(charge["amount_cent"], 600)
+            recharge = store.account_summary(user.openid)["recharge_records"][0]
+            self.assertEqual(
+                (recharge["order_id"], recharge["total_fee"], recharge["package_id"], recharge["credits"]),
+                ("single-use-order", 600, "trial_1", 1),
+            )
+
     def test_package_configuration_matches_commercial_pricing(self) -> None:
         self.assertEqual(
             [(item["id"], item["uses"], item["amount_cent"]) for item in PAYMENT_PACKAGES],
-            [("trial_1", 1, 1), ("small_5", 5, 2900), ("standard_10", 10, 5600),
+            [("trial_1", 1, 600), ("small_5", 5, 2900), ("standard_10", 10, 5600),
              ("premium_20", 20, 10600), ("business_50", 50, 25000),
              ("enterprise_100", 100, 47500)],
         )
+        self.assertEqual(PAYMENT_PACKAGES[0]["display_price"], "6")
 
     def test_existing_account_credit_is_retired_and_not_reused(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -989,6 +1102,39 @@ class PaymentModelTests(unittest.TestCase):
                 connection.commit()
             records = store.account_summary(user.openid)["recharge_records"]
             self.assertEqual([item["order_id"] for item in records], ["paid-order"])
+
+    def test_payment_poll_reads_one_owned_order_and_current_balance(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            store = AuthStore(DatabaseConfig(driver="sqlite", sqlite_path=Path(temporary) / "payment.db"))
+            user = store.find_or_create_user("poll-openid")
+            other = store.find_or_create_user("other-openid")
+            with store.connect() as connection:
+                connection.execute(
+                    "INSERT INTO pay_order(order_id, openid, total_fee, package_id, credits, "
+                    "order_status, pay_status, pay_time) VALUES (?, ?, 600, 'trial_1', 1, 'paid', 1, CURRENT_TIMESTAMP)",
+                    ("LB20260901000000ABCDEF", user.openid),
+                )
+                connection.execute(
+                    "UPDATE wx_user SET balance_cent = 600, use_credits = 1, pay_status = 1 WHERE openid = ?",
+                    (user.openid,),
+                )
+                connection.commit()
+            status = store.payment_order_status(user.openid, "LB20260901000000ABCDEF")
+            self.assertEqual((status["paid"], status["balance_cent"], status["remaining_uses"]), (True, 600, 1))
+            self.assertIsNone(store.payment_order_status(other.openid, "LB20260901000000ABCDEF"))
+
+    def test_payment_client_request_id_is_unique_per_user(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            store = AuthStore(DatabaseConfig(driver="sqlite", sqlite_path=Path(temporary) / "payment.db"))
+            user = store.find_or_create_user("idempotent-openid")
+            with store.connect() as connection:
+                statement = (
+                    "INSERT INTO pay_order(order_id, openid, total_fee, client_request_id, "
+                    "order_status, pay_status) VALUES (?, ?, 600, ?, 'pending', 0)"
+                )
+                connection.execute(statement, ("order-one", user.openid, "same-client-request"))
+                with self.assertRaises(sqlite3.IntegrityError):
+                    connection.execute(statement, ("order-two", user.openid, "same-client-request"))
 
     def test_paid_dependency_rejects_unpaid_user(self) -> None:
         with self.assertRaises(HTTPException) as raised:

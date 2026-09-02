@@ -34,43 +34,73 @@ const balanceBadge = document.getElementById("balanceBadge");
 const mobileBalanceBadge = document.getElementById("mobileBalanceBadge");
 const rechargeDialog = document.getElementById("rechargeDialog");
 const closeRechargeDialog = document.getElementById("closeRechargeDialog");
+const rechargeOptions = document.getElementById("rechargeOptions");
 
 const allowedTypes = new Set(["image/jpeg", "image/png", "image/webp"]);
 const maxBytes = 20 * 1024 * 1024;
 const currentJobStorageKey = "product-visual.currentJobId";
 const draftDatabaseName = "product-visual-workflow";
 const draftStoreName = "uploads";
+const initialBalanceReady = document.body.dataset.balanceReady === "true";
 let selectedFile = null;
 let previewUrl = null;
 let eventSource = null;
 let currentUserId = null;
 let currentResultData = null;
-let paymentRequired = true;
+let paymentRequired = document.body.dataset.paymentRequired !== "false";
 let currentServiceStatus = "unpaid";
-let remainingUses = 0;
+let remainingUses = Number(document.body.dataset.remainingUses) || 0;
+let sessionReady = initialBalanceReady;
+let sessionRequest = null;
+let pickerOpening = false;
+
+function renderRechargePackages(packages) {
+  if (!rechargeOptions || !Array.isArray(packages)) return;
+  rechargeOptions.replaceChildren(...packages.map((item) => {
+    const link = document.createElement("a");
+    link.href = `/pay?package=${encodeURIComponent(item.id)}&return_to=%2Fapp`;
+    link.append(document.createTextNode(`¥${item.display_price} `));
+    const detail = document.createElement("small");
+    detail.textContent = item.description;
+    link.append(detail);
+    return link;
+  }));
+}
 
 async function initializeSession() {
-  const response = await fetch("/api/session", { cache: "no-store", credentials: "same-origin" });
-  if (response.status === 401) {
-    location.replace("/?next=%2Fapp");
-    throw new Error("登录状态已过期，正在重新登录");
+  if (sessionRequest) return sessionRequest;
+  const request = (async () => {
+    const response = await fetch("/api/session", { cache: "no-store", credentials: "same-origin" });
+    if (response.status === 401) {
+      location.replace("/?next=%2Fapp");
+      throw new Error("登录状态已过期，正在重新登录");
+    }
+    if (!response.ok) throw new Error("无法初始化前端会话");
+    const data = await response.json();
+    if (!data.session_id) throw new Error("前端会话标识无效");
+    if (!data.user_id) throw new Error("当前用户标识无效");
+    paymentRequired = Boolean(data.payment_required);
+    currentServiceStatus = data.service_status || "unpaid";
+    remainingUses = Number(data.remaining_uses) || 0;
+    sessionReady = true;
+    renderRechargePackages(data.packages);
+    const balanceText = `余额 ¥${(Number(data.balance_cent || 0) / 100).toFixed(2)} · ${remainingUses} 次`;
+    if (balanceBadge) balanceBadge.textContent = balanceText;
+    if (mobileBalanceBadge) mobileBalanceBadge.textContent = balanceText;
+    currentUserId = String(data.user_id);
+    if (data.service_job_id) {
+      try { window.sessionStorage.setItem(currentJobStorageKey, data.service_job_id); } catch { /* ignore */ }
+    }
+    if (currentUser && data.openid_masked) currentUser.textContent = data.openid_masked;
+    if (mobileCurrentUser && data.openid_masked) mobileCurrentUser.textContent = data.openid_masked;
+    return data;
+  })();
+  sessionRequest = request;
+  try {
+    return await request;
+  } finally {
+    if (sessionRequest === request) sessionRequest = null;
   }
-  if (!response.ok) throw new Error("无法初始化前端会话");
-  const data = await response.json();
-  if (!data.session_id) throw new Error("前端会话标识无效");
-  if (!data.user_id) throw new Error("当前用户标识无效");
-  paymentRequired = Boolean(data.payment_required);
-  currentServiceStatus = data.service_status || "unpaid";
-  remainingUses = Number(data.remaining_uses) || 0;
-  const balanceText = `余额 ¥${(Number(data.balance_cent || 0) / 100).toFixed(2)} · ${remainingUses} 次`;
-  if (balanceBadge) balanceBadge.textContent = balanceText;
-  if (mobileBalanceBadge) mobileBalanceBadge.textContent = balanceText;
-  currentUserId = String(data.user_id);
-  if (data.service_job_id) {
-    try { window.sessionStorage.setItem(currentJobStorageKey, data.service_job_id); } catch { /* ignore */ }
-  }
-  if (currentUser && data.openid_masked) currentUser.textContent = data.openid_masked;
-  if (mobileCurrentUser && data.openid_masked) mobileCurrentUser.textContent = data.openid_masked;
 }
 
 function refreshIcons() {
@@ -98,16 +128,26 @@ function showRechargeDialog() {
 
 async function hasAvailableUse() {
   if (!paymentRequired) return true;
-  const response = await fetch("/api/account", { cache: "no-store", credentials: "same-origin" });
-  if (response.status === 401) { location.replace("/?next=%2Fapp"); return false; }
-  if (!response.ok) throw new Error("无法查询账户余额，请稍后重试");
-  const data = await response.json();
+  const data = await initializeSession();
   remainingUses = Number(data.remaining_uses) || 0;
   const balanceText = `余额 ¥${(Number(data.balance_cent || 0) / 100).toFixed(2)} · ${remainingUses} 次`;
   if (balanceBadge) balanceBadge.textContent = balanceText;
   if (mobileBalanceBadge) mobileBalanceBadge.textContent = balanceText;
   if (remainingUses < 1) showRechargeDialog();
   return remainingUses > 0;
+}
+
+function canSelectImageNow() {
+  // Opening a camera/gallery picker must stay inside the original user gesture.
+  // Do not put a fetch/await between the tap and the native file input action.
+  if (!sessionReady) {
+    showError("余额状态尚未就绪，请刷新页面后重试");
+    initializeSession().catch(() => {});
+    return false;
+  }
+  if (!paymentRequired || remainingUses > 0) return true;
+  showRechargeDialog();
+  return false;
 }
 
 function updatePreviewLayout() {
@@ -492,21 +532,31 @@ async function startGeneration() {
   }
 }
 
-dropZone.addEventListener("click", async () => {
+dropZone.addEventListener("click", (event) => {
+  if (event.target === fileInput) return;
   if (selectedFile) {
+    event.preventDefault();
     openPreview();
-  } else if (!fileInput.disabled && await hasAvailableUse()) {
-    fileInput.click();
+  } else if (fileInput.disabled || pickerOpening || !canSelectImageNow()) {
+    event.preventDefault();
+  } else {
+    pickerOpening = true;
+    window.setTimeout(() => { pickerOpening = false; }, 1500);
   }
 });
-dropZone.addEventListener("keydown", async (event) => {
+dropZone.addEventListener("keydown", (event) => {
   if (event.key === "Enter" || event.key === " ") {
     event.preventDefault();
     if (selectedFile) openPreview();
-    else if (!fileInput.disabled && await hasAvailableUse()) fileInput.click();
+    else if (!fileInput.disabled && !pickerOpening && canSelectImageNow()) {
+      pickerOpening = true;
+      fileInput.click();
+      window.setTimeout(() => { pickerOpening = false; }, 1500);
+    }
   }
 });
 fileInput.addEventListener("change", async () => {
+  pickerOpening = false;
   if (fileInput.files[0]) await setSelectedFile(fileInput.files[0]);
 });
 ["dragenter", "dragover"].forEach((name) => {
@@ -522,7 +572,7 @@ fileInput.addEventListener("change", async () => {
   });
 });
 dropZone.addEventListener("drop", async (event) => {
-  if (!fileInput.disabled && event.dataTransfer.files[0] && await hasAvailableUse()) await setSelectedFile(event.dataTransfer.files[0]);
+  if (!fileInput.disabled && event.dataTransfer.files[0] && canSelectImageNow()) await setSelectedFile(event.dataTransfer.files[0]);
 });
 clearButton.addEventListener("click", (event) => {
   event.stopPropagation();
@@ -530,6 +580,7 @@ clearButton.addEventListener("click", (event) => {
 });
 inputPreview.addEventListener("load", updatePreviewLayout);
 expandPreview.addEventListener("click", (event) => {
+  event.preventDefault();
   event.stopPropagation();
   openPreview();
 });
@@ -538,9 +589,15 @@ previewDialog.addEventListener("click", (event) => {
   if (event.target === previewDialog) previewDialog.close();
 });
 window.addEventListener("resize", updatePreviewLayout);
-window.addEventListener("pageshow", () => { initializeSession().catch(() => {}); });
+window.addEventListener("pageshow", (event) => {
+  pickerOpening = false;
+  if (event.persisted) initializeSession().catch(() => {});
+});
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden) initializeSession().catch(() => {});
+  if (!document.hidden) {
+    pickerOpening = false;
+    initializeSession().catch(() => {});
+  }
 });
 generateButton.addEventListener("click", startGeneration);
 downloadButton.addEventListener("click", async (event) => {

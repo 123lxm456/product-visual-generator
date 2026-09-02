@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
     <meta name="theme-color" content="#18221d">
     <title>Product Visual Studio</title>
-    <link rel="stylesheet" href="/app.css?v=20260813-3">
+    <link rel="stylesheet" href="/app.css?v=20260902-1">
   </head>
   <body>
     <header class="topbar">
@@ -54,8 +54,8 @@
             </button>
           </div>
 
-          <input id="fileInput" type="file" accept="image/jpeg,image/png,image/webp" hidden>
-          <div id="dropZone" class="drop-zone" role="button" tabindex="0" aria-label="选择商品图片">
+          <label id="dropZone" class="drop-zone" for="fileInput" role="button" tabindex="0" aria-label="选择商品图片">
+            <input id="fileInput" type="file" accept="image/jpeg,image/png,image/webp" hidden>
             <div id="emptyUpload" class="upload-empty">
               <i data-lucide="image-plus"></i>
               <strong>从相册选择或直接拍摄</strong>
@@ -65,7 +65,7 @@
             <button id="expandPreview" class="preview-expand" type="button" title="查看完整图片" hidden>
               <i data-lucide="maximize-2"></i>
             </button>
-          </div>
+          </label>
           <div id="fileMeta" class="file-meta" hidden>
             <span id="fileName"></span>
             <span id="fileSize"></span>
@@ -165,19 +165,14 @@
       <span class="recharge-kicker">ACCOUNT BALANCE</span>
       <h2 id="rechargeDialogTitle">余额不足</h2>
       <p>选择商品图片前需保留至少 1 次可用次数。充值完成后返回本页即可继续。</p>
-      <div class="recharge-options">
-        <a href="/pay?package=trial_1&amp;return_to=%2Fapp">¥0.01 <small>1件体验</small></a>
-        <a href="/pay?package=small_5&amp;return_to=%2Fapp">¥29 <small>5件套餐</small></a>
-        <a href="/pay?package=standard_10&amp;return_to=%2Fapp">¥56 <small>10件套餐</small></a>
-        <a href="/pay?package=premium_20&amp;return_to=%2Fapp">¥106 <small>20件套餐</small></a>
-        <a href="/pay?package=business_50&amp;return_to=%2Fapp">¥250 <small>50件套餐</small></a>
-        <a href="/pay?package=enterprise_100&amp;return_to=%2Fapp">¥475 <small>100件套餐</small></a>
+      <div id="rechargeOptions" class="recharge-options">
+        <a href="/pay?return_to=%2Fapp">前往充值 <small>选择充值套餐</small></a>
       </div>
       <a class="profile-recharge-link" href="/profile">查看个人中心与历史记录</a>
     </dialog>
 
     <script src="https://unpkg.com/lucide@0.468.0/dist/umd/lucide.min.js"></script>
     <script src="/download.js?v=20260813-5"></script>
-    <script src="/app.js?v=20260813-5"></script>
+    <script src="/app.js?v=20260902-1"></script>
   </body>
 </html>

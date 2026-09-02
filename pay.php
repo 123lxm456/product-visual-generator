@@ -27,17 +27,24 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST') {
     json_response(['detail' => '仅支持 POST 请求'], 405);
 }
 
+$clientRequestId = trim((string)($_SERVER['HTTP_X_PAYMENT_REQUEST_ID'] ?? ''));
+if (!preg_match('/^[A-Za-z0-9_-]{16,64}$/', $clientRequestId)) {
+    $clientRequestId = bin2hex(random_bytes(16));
+}
+payment_timing_start($clientRequestId);
 assert_same_origin_request();
 $requestBody = json_decode((string)file_get_contents('php://input'), true);
 $requestBody = is_array($requestBody) ? $requestBody : [];
 $user = payment_bridge_user($requestBody);
 $pdo = database();
+payment_timing_mark('database_connect');
 $paymentMode = is_array($requestBody) ? strtolower((string)($requestBody['payment_mode'] ?? 'jsapi')) : 'jsapi';
 $packageId = trim((string)($requestBody['package_id'] ?? ''));
 $selectedPackage = payment_package($packageId);
 if ($selectedPackage === null) {
     json_response(['detail' => '请选择有效的充值套餐'], 400);
 }
+payment_timing_mark('package_validation');
 $amount = (int)$selectedPackage['amount_cent'];
 $credits = (int)$selectedPackage['uses'];
 $packageName = (string)$selectedPackage['name'];
@@ -54,6 +61,7 @@ try {
     // the configured keys, so unreadable/invalid certificates are reported as
     // configuration errors instead of leaving unusable pending orders behind.
     $client = wechatpay_client();
+    payment_timing_mark('configuration');
     // Validate the session under lock. Recharge entitlement belongs to the
     // OpenID account and remains available across later login sessions.
     $stage = 'database';
@@ -64,21 +72,50 @@ try {
         $pdo->rollBack();
         json_response(['detail' => '充值账户不存在，请重新登录', 'error_code' => 'PAY_ACCOUNT_MISSING'], 401);
     }
+    payment_timing_mark('db_account_lock');
+    $existing = $pdo->prepare(
+        'SELECT order_id, payment_payload FROM pay_order ' .
+        'WHERE BINARY openid = BINARY ? AND client_request_id = ? LIMIT 1'
+    );
+    $existing->execute([$user['openid'], $clientRequestId]);
+    $existingOrder = $existing->fetch();
+    payment_timing_mark('db_idempotency');
+    if ($existingOrder) {
+        $pdo->commit();
+        $storedPayload = json_decode((string)($existingOrder['payment_payload'] ?? ''), true);
+        if (is_array($storedPayload)) {
+            $storedPayload['reused'] = true;
+            payment_timing_mark('idempotency_reuse');
+            json_response($storedPayload);
+        }
+        payment_timing_mark('idempotency_wait');
+        json_response([
+            'detail' => '同一支付订单正在创建，请勿重复提交',
+            'error_code' => 'PAY_ORDER_IN_PROGRESS',
+            'order_no' => $existingOrder['order_id'],
+        ], 409);
+    }
     $recentPending = $pdo->prepare(
         "SELECT COUNT(*) FROM pay_order WHERE BINARY openid = BINARY ? " .
         "AND order_status = 'pending' AND create_time >= DATE_SUB(UTC_TIMESTAMP(), INTERVAL 10 MINUTE)"
     );
     $recentPending->execute([$user['openid']]);
+    payment_timing_mark('db_rate_limit');
     if ((int)$recentPending->fetchColumn() >= 10) {
         $pdo->rollBack();
         json_response(['detail' => '创建支付订单过于频繁，请稍后重试', 'error_code' => 'PAY_RATE_LIMITED'], 429);
     }
     $insert = $pdo->prepare(
-        "INSERT INTO pay_order(order_id, openid, session_token_hash, total_fee, package_id, package_name, credits, order_status, pay_status)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 0)"
+        "INSERT INTO pay_order(order_id, openid, session_token_hash, total_fee, package_id, package_name, credits,
+         client_request_id, payment_mode, order_status, pay_status)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0)"
     );
-    $insert->execute([$orderNo, $user['openid'], $user['session_token_hash'], $amount, $packageId, $packageName, $credits]);
+    $insert->execute([
+        $orderNo, $user['openid'], $user['session_token_hash'], $amount, $packageId,
+        $packageName, $credits, $clientRequestId, $paymentMode,
+    ]);
     $pdo->commit();
+    payment_timing_mark('db_order_insert');
 
     $request = [
         'appid' => wechat_app_id(),
@@ -92,10 +129,23 @@ try {
         $request['payer'] = ['openid' => $user['openid']];
     }
     $stage = 'wechat_api';
+    $networkStats = [];
     $response = $client
         ->chain('v3/pay/transactions/' . $paymentMode)
-        ->post(['json' => $request]);
+        ->post(['json' => $request, 'on_stats' => static function ($stats) use (&$networkStats): void {
+            $networkStats = $stats->getHandlerStats();
+        }]);
     $body = json_decode((string)$response->getBody(), true, 512, JSON_THROW_ON_ERROR);
+    $dns = (float)($networkStats['namelookup_time'] ?? 0);
+    $connect = (float)($networkStats['connect_time'] ?? 0);
+    $tls = (float)($networkStats['appconnect_time'] ?? 0);
+    $firstByte = (float)($networkStats['starttransfer_time'] ?? 0);
+    payment_timing_metric('wx_dns', $dns * 1000);
+    payment_timing_metric('wx_tcp', ($connect - $dns) * 1000);
+    payment_timing_metric('wx_tls', ($tls - $connect) * 1000);
+    payment_timing_metric('wx_ttfb', ($firstByte - max($tls, $connect)) * 1000);
+    payment_timing_metric('wx_transfer_total', (float)($networkStats['total_time'] ?? 0) * 1000);
+    payment_timing_mark('wechat_api');
 
     if ($paymentMode === 'native') {
         $stage = 'qr_code';
@@ -105,12 +155,17 @@ try {
         }
         $qrCode = new QrCode(data: $codeUrl, size: 280, margin: 12);
         $qrResult = (new SvgWriter())->write($qrCode);
-        json_response([
+        $result = [
             'paid' => false,
             'payment_mode' => 'native',
             'order_no' => $orderNo,
             'qr_data_uri' => $qrResult->getDataUri(),
-        ]);
+        ];
+        payment_timing_mark('qr_code');
+        $savePayload = $pdo->prepare('UPDATE pay_order SET payment_payload = ? WHERE order_id = ?');
+        $savePayload->execute([json_encode($result, JSON_UNESCAPED_SLASHES), $orderNo]);
+        payment_timing_mark('payload_store');
+        json_response($result);
     }
 
     $prepayId = (string)($body['prepay_id'] ?? '');
@@ -130,12 +185,17 @@ try {
         merchant_private_key()
     );
     $params['signType'] = 'RSA';
-    json_response([
+    payment_timing_mark('jsapi_sign');
+    $result = [
         'paid' => false,
         'payment_mode' => 'jsapi',
         'order_no' => $orderNo,
         'payment' => $params,
-    ]);
+    ];
+    $savePayload = $pdo->prepare('UPDATE pay_order SET payment_payload = ? WHERE order_id = ?');
+    $savePayload->execute([json_encode($result, JSON_UNESCAPED_SLASHES), $orderNo]);
+    payment_timing_mark('payload_store');
+    json_response($result);
 } catch (Throwable $error) {
     if ($pdo->inTransaction()) {
         $pdo->rollBack();

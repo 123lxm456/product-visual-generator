@@ -137,8 +137,15 @@ job/
 
 ## 注意事项
 
-- `config/payment_packages.json` 是套餐金额和次数的唯一服务端来源。
+- 当前基础价格为 **1 件 6 元**（600 分）。`config/payment_packages.json` 是套餐金额、次数和展示价格的唯一来源，Python API 与 PHP 微信支付入口会同时校验展示价格是否等于实际支付金额。
+- 5/10/20/50/100 件是独立设置的优惠套餐，当前继续使用 29/56/106/250/475 元；成功生成后按对应充值批次的套餐均价逐次扣减。
 - `jewelry_workflow/product_spec.py` 仍用于读取历史规格，不能删除。
 - 旧完成任务若只有 `jewelry-long.png`，读取接口仍兼容；新任务只写入 `product-long.png`。
 - 运行测试：`.venv/bin/python -m unittest discover -s tests -v`。
 - 基础检查：`python -m compileall`、`bash -n run_workflow.sh`、`node --check web/*.js`、`php -l`。
+
+### 充值性能诊断
+
+浏览器控制台会输出 `[profile timing]` 和 `[payment timing]`，其中包含点击到界面可见、账户/套餐读取、可见反馈、订单创建和支付参数就绪耗时。Network 面板中的 `Server-Timing` 可与服务日志按 `X-Payment-Request-Id` 对齐。
+
+FastAPI 日志拆分 `auth`、`account_db`、`history_scan` 和请求总耗时；PHP 支付日志拆分授权验签、授权数据库查询、账户锁、幂等检查、限速检查、订单写入、微信接口、签名/二维码和支付参数保存。微信请求还记录 `wx_dns`、`wx_tcp`、`wx_tls`、`wx_ttfb` 与 `wx_transfer_total`，可用于区分数据库、第三方支付和服务器出网问题。日志不记录 OpenID、授权令牌或支付密钥。

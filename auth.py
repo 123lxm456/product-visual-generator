@@ -216,12 +216,15 @@ class AuthStore:
                     CREATE TABLE IF NOT EXISTS pay_order (
                         order_id TEXT PRIMARY KEY,
                         openid TEXT NOT NULL,
-                        total_fee INTEGER NOT NULL DEFAULT 1,
+                        total_fee INTEGER NOT NULL,
                         package_id TEXT,
                         package_name TEXT,
                         credits INTEGER,
                         pay_status INTEGER NOT NULL DEFAULT 0 CHECK(pay_status IN (0, 1)),
                         transaction_id TEXT UNIQUE,
+                        client_request_id TEXT,
+                        payment_mode TEXT,
+                        payment_payload TEXT,
                         job_id TEXT UNIQUE,
                         create_time TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                         pay_time TEXT,
@@ -283,6 +286,17 @@ class AuthStore:
                         "WHEN consumed_at IS NOT NULL OR job_id IS NOT NULL THEN 'consumed' "
                         "WHEN pay_status = 1 THEN 'paid' ELSE 'pending' END"
                     )
+                for column, declaration in (
+                    ("client_request_id", "TEXT"),
+                    ("payment_mode", "TEXT"),
+                    ("payment_payload", "TEXT"),
+                ):
+                    if column not in order_columns:
+                        connection.execute(f"ALTER TABLE pay_order ADD COLUMN {column} {declaration}")
+                connection.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_pay_order_client_request "
+                    "ON pay_order(openid, client_request_id)"
+                )
                 for column, declaration in (
                     ("package_id", "TEXT"),
                     ("package_name", "TEXT"),
@@ -358,19 +372,23 @@ class AuthStore:
                     CREATE TABLE IF NOT EXISTS pay_order (
                         order_id VARCHAR(32) NOT NULL PRIMARY KEY COMMENT '商户订单号',
                         openid VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
-                        total_fee INT NOT NULL DEFAULT 1 COMMENT '单位分',
+                        total_fee INT NOT NULL COMMENT '单位分，必须使用订单套餐金额快照',
                         package_id VARCHAR(32) NULL COMMENT '套餐ID快照',
                         package_name VARCHAR(64) NULL COMMENT '套餐名称快照',
                         credits INT UNSIGNED NULL COMMENT '购买生成次数快照',
                         pay_status TINYINT NOT NULL DEFAULT 0 COMMENT '0待支付 1已支付',
                         transaction_id VARCHAR(64) NULL UNIQUE,
+                        client_request_id VARCHAR(64) NULL COMMENT '前端单次提交幂等键',
+                        payment_mode VARCHAR(8) NULL,
+                        payment_payload MEDIUMTEXT NULL,
                         job_id VARCHAR(32) NULL UNIQUE COMMENT '本次支付唯一绑定的生成任务',
                         create_time DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
                         pay_time DATETIME NULL,
                         consumed_at DATETIME NULL,
                         session_token_hash CHAR(64) NULL COMMENT '创建订单的登录会话',
                         order_status ENUM('pending', 'paid', 'processing', 'consumed') NOT NULL DEFAULT 'pending',
-                        INDEX idx_pay_order_openid(openid, create_time)
+                        INDEX idx_pay_order_openid(openid, create_time),
+                        UNIQUE KEY idx_pay_order_client_request(openid, client_request_id)
                     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
                 """)
                 cursor.execute("SHOW COLUMNS FROM pay_order LIKE 'job_id'")
@@ -407,10 +425,28 @@ class AuthStore:
                     ("package_id", "VARCHAR(32) NULL COMMENT '套餐ID快照'"),
                     ("package_name", "VARCHAR(64) NULL COMMENT '套餐名称快照'"),
                     ("credits", "INT UNSIGNED NULL COMMENT '购买生成次数快照'"),
+                    ("client_request_id", "VARCHAR(64) NULL COMMENT '前端单次提交幂等键'"),
+                    ("payment_mode", "VARCHAR(8) NULL"),
+                    ("payment_payload", "MEDIUMTEXT NULL"),
                 ):
                     cursor.execute(f"SHOW COLUMNS FROM pay_order LIKE '{column}'")
                     if cursor.fetchone() is None:
                         self._execute(connection, f"ALTER TABLE pay_order ADD COLUMN {column} {definition}")
+                cursor.execute("SHOW INDEX FROM pay_order WHERE Key_name = 'idx_pay_order_client_request'")
+                if cursor.fetchone() is None:
+                    self._execute(
+                        connection,
+                        "CREATE UNIQUE INDEX idx_pay_order_client_request "
+                        "ON pay_order(openid, client_request_id)",
+                    )
+                cursor.execute("SHOW COLUMNS FROM pay_order LIKE 'total_fee'")
+                total_fee_column = cursor.fetchone()
+                if total_fee_column is not None and total_fee_column.get("Default") is not None:
+                    self._execute(
+                        connection,
+                        "ALTER TABLE pay_order MODIFY total_fee INT NOT NULL "
+                        "COMMENT '单位分，必须使用订单套餐金额快照'",
+                    )
                 self._execute(connection, """
                     CREATE TABLE IF NOT EXISTS generation_charge (
                         job_id VARCHAR(32) NOT NULL PRIMARY KEY,
@@ -741,6 +777,29 @@ class AuthStore:
             "recharge_records": [dict(row) for row in orders],
             "consumption_records": [dict(row) for row in charges if str(row["status"]) == "completed"],
         }
+
+    def payment_order_status(self, openid: str, order_id: str) -> dict[str, Any] | None:
+        """Read only the order and current credit needed by payment polling."""
+        marker = self.placeholder
+        with self.connect() as connection:
+            order = self._execute(
+                connection,
+                f"SELECT order_id, total_fee, package_id, credits, pay_status, order_status, pay_time "
+                f"FROM pay_order WHERE order_id = {marker} AND openid = {marker} LIMIT 1",
+                (order_id, openid),
+            ).fetchone()
+            if order is None:
+                return None
+            account = self._execute(
+                connection,
+                f"SELECT balance_cent, use_credits FROM wx_user WHERE openid = {marker} LIMIT 1",
+                (openid,),
+            ).fetchone()
+        result = dict(order)
+        result["paid"] = bool(result["pay_status"]) and result["order_status"] == "paid"
+        result["balance_cent"] = int(account["balance_cent"]) if account else 0
+        result["remaining_uses"] = int(account["use_credits"]) if account else 0
+        return result
 
     def reserved_generations(self) -> list[dict[str, Any]]:
         """Return reservations for the job watchdog and reconciliation pass."""

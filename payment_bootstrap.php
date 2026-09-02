@@ -121,6 +121,12 @@ function payment_packages(): array
         if ($id === '' || isset($packages[$id]) || $uses < 1 || $amount < 1 || $amount % $uses !== 0) {
             throw new RuntimeException('充值套餐 ID、次数或金额无效');
         }
+        $expectedDisplayPrice = $amount % 100 === 0
+            ? (string)intdiv($amount, 100)
+            : number_format($amount / 100, 2, '.', '');
+        if ((string)($package['display_price'] ?? '') !== $expectedDisplayPrice) {
+            throw new RuntimeException('支付套餐展示价格与实际金额不一致');
+        }
         $package['id'] = $id;
         $package['uses'] = $uses;
         $package['amount_cent'] = $amount;
@@ -139,8 +145,70 @@ function json_response(array $payload, int $status = 200): void
     http_response_code($status);
     header('Content-Type: application/json; charset=utf-8');
     header('Cache-Control: no-store');
+    payment_timing_finish($status);
     echo json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
     exit;
+}
+
+function payment_timing_start(string $requestId): void
+{
+    $GLOBALS['lookbook_payment_timing'] = [
+        'request_id' => $requestId,
+        'started' => hrtime(true),
+        'last' => hrtime(true),
+        'stages' => [],
+        'metrics' => [],
+    ];
+    header('X-Payment-Request-Id: ' . $requestId);
+}
+
+function payment_timing_metric(string $stage, float $duration): void
+{
+    $timing = $GLOBALS['lookbook_payment_timing'] ?? null;
+    if (!is_array($timing)) {
+        return;
+    }
+    $timing['metrics'][$stage] = round(max(0, $duration), 1);
+    $GLOBALS['lookbook_payment_timing'] = $timing;
+}
+
+function payment_timing_mark(string $stage): void
+{
+    $timing = $GLOBALS['lookbook_payment_timing'] ?? null;
+    if (!is_array($timing)) {
+        return;
+    }
+    $now = hrtime(true);
+    $timing['stages'][$stage] = round(($now - $timing['last']) / 1_000_000, 1);
+    $timing['last'] = $now;
+    $GLOBALS['lookbook_payment_timing'] = $timing;
+}
+
+function payment_timing_finish(int $status): void
+{
+    $timing = $GLOBALS['lookbook_payment_timing'] ?? null;
+    if (!is_array($timing) || !empty($timing['finished'])) {
+        return;
+    }
+    $timing['finished'] = true;
+    $total = round((hrtime(true) - $timing['started']) / 1_000_000, 1);
+    $serverTiming = [];
+    foreach ($timing['stages'] as $stage => $duration) {
+        $serverTiming[] = $stage . ';dur=' . $duration;
+    }
+    foreach ($timing['metrics'] as $stage => $duration) {
+        $serverTiming[] = $stage . ';dur=' . $duration;
+    }
+    $serverTiming[] = 'total;dur=' . $total;
+    header('Server-Timing: ' . implode(', ', $serverTiming));
+    error_log('[lookbook payment timing] ' . json_encode([
+        'request_id' => $timing['request_id'],
+        'status' => $status,
+        'stages_ms' => $timing['stages'],
+        'network_ms' => $timing['metrics'],
+        'total_ms' => $total,
+    ], JSON_UNESCAPED_SLASHES));
+    $GLOBALS['lookbook_payment_timing'] = $timing;
 }
 
 function payment_log(Throwable $error): void
@@ -274,6 +342,7 @@ function payment_bridge_user(array $requestBody): array
         $openid === '' || strlen($openid) > 128 || !preg_match('/^[a-f0-9]{64}$/', $sessionHash)) {
         json_response(['detail' => '支付授权已过期，请刷新页面后重试', 'error_code' => 'PAY_AUTH_EXPIRED'], 401);
     }
+    payment_timing_mark('auth_signature');
     $statement = database()->prepare(
         "SELECT users.id, users.openid, users.status FROM users
          JOIN sessions ON sessions.user_id = users.id
@@ -284,6 +353,7 @@ function payment_bridge_user(array $requestBody): array
     );
     $statement->execute([$openid, $sessionHash, gmdate('Y-m-d\\TH:i:sP')]);
     $user = $statement->fetch();
+    payment_timing_mark('auth_database');
     if (!$user) {
         json_response(['detail' => '支付账户不存在，请重新登录', 'error_code' => 'PAY_ACCOUNT_MISMATCH'], 401);
     }
@@ -387,6 +457,10 @@ function wechatpay_client()
         'serial' => merchant_certificate_serial(),
         'privateKey' => merchant_private_key(),
         'certs' => [platform_public_key_id() => platform_public_key()],
+        // Guzzle otherwise has no total timeout and a stalled upstream can
+        // leave the recharge button spinning indefinitely.
+        'connect_timeout' => (float)config('WX_CONNECT_TIMEOUT_SECONDS', '3'),
+        'timeout' => (float)config('WX_REQUEST_TIMEOUT_SECONDS', '10'),
     ]);
 }
 

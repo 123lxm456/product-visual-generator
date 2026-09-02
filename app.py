@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import logging
 import os
 import secrets
 import signal
@@ -47,6 +48,8 @@ from auth import (
 )
 
 
+logger = logging.getLogger("uvicorn.error")
+logger.setLevel(logging.INFO)
 ROOT = Path(__file__).resolve().parent
 load_dotenv(ROOT / ".env")
 WEB_ROOT = ROOT / "web"
@@ -192,11 +195,20 @@ def load_payment_packages() -> list[dict[str, object]]:
             raise RuntimeError("充值套餐 ID、次数或金额无效")
         if amount_cent % uses != 0:
             raise RuntimeError(f"充值套餐 {package_id} 的金额必须能按次数精确扣减")
+        expected_display_price = (
+            str(amount_cent // 100) if amount_cent % 100 == 0 else f"{amount_cent / 100:.2f}"
+        )
+        if str(package.get("display_price", "")) != expected_display_price:
+            raise RuntimeError(f"充值套餐 {package_id} 的展示价格与实际支付金额不一致")
         seen.add(package_id)
     return packages
 
 
 PAYMENT_PACKAGES = load_payment_packages()
+SINGLE_USE_PACKAGE = next((item for item in PAYMENT_PACKAGES if int(item["uses"]) == 1), None)
+if SINGLE_USE_PACKAGE is None:
+    raise RuntimeError("充值套餐必须包含 1 件基础套餐")
+BASE_PRICE_CENT = int(SINGLE_USE_PACKAGE["amount_cent"])
 
 
 def _urlsafe_encode(value: bytes) -> str:
@@ -569,6 +581,7 @@ app = FastAPI(title="General Product Visual Generation System", lifespan=lifespa
 @app.middleware("http")
 async def browser_security(request: Request, call_next):
     """Reject cross-site state changes and attach baseline browser hardening."""
+    request_started = time.perf_counter()
     if request.method not in {"GET", "HEAD", "OPTIONS", "TRACE"}:
         fetch_site = request.headers.get("sec-fetch-site", "").lower()
         supplied_origin = request.headers.get("origin", "")
@@ -583,6 +596,22 @@ async def browser_security(request: Request, call_next):
         if content_length.isdigit() and int(content_length) > MAX_UPLOAD_BYTES + 1024 * 1024:
             return JSONResponse({"detail": "上传请求体过大"}, status_code=413)
     response = await call_next(request)
+    total_ms = (time.perf_counter() - request_started) * 1000
+    timing_parts = [f"app;dur={total_ms:.1f}"]
+    auth_ms = getattr(request.state, "auth_ms", None)
+    if auth_ms is not None:
+        timing_parts.insert(0, f"auth;dur={auth_ms:.1f}")
+    existing_timing = response.headers.get("Server-Timing")
+    if existing_timing:
+        timing_parts.insert(0, existing_timing)
+    response.headers["Server-Timing"] = ", ".join(timing_parts)
+    if request.url.path.startswith(("/api/payment", "/api/account")):
+        request_id = request.headers.get("x-payment-request-id", "-")[:80]
+        logger.info(
+            "api_timing request_id=%s method=%s path=%s status=%s auth_ms=%s total_ms=%.1f",
+            request_id, request.method, request.url.path, response.status_code,
+            "-" if auth_ms is None else f"{auth_ms:.1f}", total_ms,
+        )
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "no-referrer")
@@ -598,8 +627,12 @@ async def browser_security(request: Request, call_next):
     return response
 
 
-def authenticated_user(request: Request) -> User:
-    return current_user(request, auth_store)
+async def authenticated_user(request: Request) -> User:
+    started = time.perf_counter()
+    try:
+        return await asyncio.to_thread(current_user, request, auth_store)
+    finally:
+        request.state.auth_ms = (time.perf_counter() - started) * 1000
 
 
 def paid_user(user: User = Depends(authenticated_user)) -> User:
@@ -641,12 +674,26 @@ async def home(request: Request, next: str = "/app") -> Response:
 
 @app.get("/app", include_in_schema=False)
 async def workspace(request: Request) -> Response:
-    return protected_page(request, "/app", "index.html")
+    user = await asyncio.to_thread(auth_store.user_for_token, request.cookies.get(SESSION_COOKIE))
+    if user is None:
+        response = RedirectResponse(url="/?next=%2Fapp", status_code=303)
+        clear_session_cookie(response)
+        return no_store(response)
+    html = await asyncio.to_thread((WEB_ROOT / "index.html").read_text, encoding="utf-8")
+    initial_state = (
+        f'<body data-balance-ready="true" '
+        f'data-payment-required="{str(PAYMENT_REQUIRED).lower()}" '
+        f'data-remaining-uses="{user.remaining_uses}">'
+    )
+    return no_store(HTMLResponse(html.replace("<body>", initial_state, 1)))
 
 
 @app.get("/pay", include_in_schema=False)
 async def payment_page(request: Request) -> Response:
-    return protected_page(request, "/pay", "pay.html")
+    # The payment shell contains no account data. Serve it immediately and let
+    # /api/payment/status perform the single authoritative session/account read.
+    # This removes a duplicate DB lookup from the click-to-visible path.
+    return no_store(FileResponse(WEB_ROOT / "pay.html"))
 
 
 @app.get("/profile", include_in_schema=False)
@@ -761,37 +808,31 @@ async def web_session(response: Response, user: User = Depends(authenticated_use
         "openid_masked": f"***{user.openid[-4:]}", "pay_status": user.pay_status,
         "service_status": user.service_status, "service_job_id": user.service_job_id,
         "balance_cent": user.balance_cent, "remaining_uses": user.remaining_uses,
-        "payment_required": PAYMENT_REQUIRED,
+        "payment_required": PAYMENT_REQUIRED, "base_price_cent": BASE_PRICE_CENT,
+        "packages": PAYMENT_PACKAGES,
     }
 
 
 @app.get("/api/payment/status")
 async def payment_status(request: Request, response: Response, user: User = Depends(authenticated_user)) -> dict[str, object]:
-    refreshed = await asyncio.to_thread(auth_store.user_for_token, request.cookies.get(SESSION_COOKIE))
-    if refreshed is None:
-        raise HTTPException(status_code=401, detail="用户不存在")
     response.headers["Cache-Control"] = "no-store"
+    authorization = issue_payment_authorization(user)
     return {
-        "paid": not PAYMENT_REQUIRED or refreshed.remaining_uses > 0,
-        "pay_status": refreshed.pay_status,
-        "service_status": refreshed.service_status,
+        "paid": not PAYMENT_REQUIRED or user.remaining_uses > 0,
+        "pay_status": user.pay_status,
+        "service_status": user.service_status,
         "create_url": PAY_CREATE_URL,
-        "balance_cent": refreshed.balance_cent,
-        "remaining_uses": refreshed.remaining_uses,
+        "balance_cent": user.balance_cent,
+        "remaining_uses": user.remaining_uses,
+        "base_price_cent": BASE_PRICE_CENT,
         "packages": PAYMENT_PACKAGES,
+        **authorization,
     }
 
 
-@app.post("/api/payment/authorization")
-async def payment_authorization(request: Request, user: User = Depends(authenticated_user)) -> dict[str, object]:
-    """Issue a short-lived signed identity for the separate PHP payment runtime.
-
-    PHP no longer has to choose between duplicate/path-scoped browser cookies;
-    it verifies this server-signed OpenID and session hash instead.
-    """
+def issue_payment_authorization(user: User) -> dict[str, object]:
     if not PAY_BRIDGE_SECRET:
         raise HTTPException(status_code=503, detail="支付授权密钥尚未配置")
-    abuse_limiter.check("payment-authorization", f"{user.id}:{request_identity(request)}", RATE_LIMIT_PAYMENT_AUTH, 60)
     expires_at = int(time.time()) + 300
     payload = {
         "v": 1, "sub": user.openid, "sid": user.session_hash,
@@ -802,7 +843,32 @@ async def payment_authorization(request: Request, user: User = Depends(authentic
     ).decode("ascii").rstrip("=")
     signature = hmac.new(PAY_BRIDGE_SECRET.encode("utf-8"), encoded.encode("ascii"), hashlib.sha256).digest()
     encoded_signature = base64.urlsafe_b64encode(signature).decode("ascii").rstrip("=")
-    return {"authorization": f"{encoded}.{encoded_signature}", "expires_at": expires_at}
+    return {"authorization": f"{encoded}.{encoded_signature}", "authorization_expires_at": expires_at}
+
+
+@app.post("/api/payment/authorization")
+async def payment_authorization(request: Request, user: User = Depends(authenticated_user)) -> dict[str, object]:
+    """Issue a short-lived signed identity for the separate PHP payment runtime.
+
+    PHP no longer has to choose between duplicate/path-scoped browser cookies;
+    it verifies this server-signed OpenID and session hash instead.
+    """
+    abuse_limiter.check("payment-authorization", f"{user.id}:{request_identity(request)}", RATE_LIMIT_PAYMENT_AUTH, 60)
+    authorization = issue_payment_authorization(user)
+    return {
+        "authorization": authorization["authorization"],
+        "expires_at": authorization["authorization_expires_at"],
+    }
+
+
+@app.get("/api/payment/orders/{order_no}")
+async def payment_order_status(order_no: str, user: User = Depends(authenticated_user)) -> dict[str, object]:
+    if len(order_no) > 40 or not order_no.startswith("LB") or not order_no[2:].isalnum():
+        raise HTTPException(status_code=400, detail="支付订单号无效")
+    order = await asyncio.to_thread(auth_store.payment_order_status, user.openid, order_no)
+    if order is None:
+        raise HTTPException(status_code=404, detail="支付订单不存在")
+    return order
 
 
 def generation_history(user: User) -> list[dict[str, object]]:
@@ -860,17 +926,29 @@ def generation_history(user: User) -> list[dict[str, object]]:
 async def account(user: User = Depends(authenticated_user)) -> dict[str, object]:
     # History scans and SQLite/MySQL reads are blocking operations. Run them in
     # parallel threads so a large account cannot stall unrelated API polling.
-    summary, records = await asyncio.gather(
-        asyncio.to_thread(auth_store.account_summary, user.openid),
-        asyncio.to_thread(generation_history, user),
+    def measured(callable_, *args):
+        started = time.perf_counter()
+        value = callable_(*args)
+        return value, (time.perf_counter() - started) * 1000
+
+    (summary, summary_ms), (records, history_ms) = await asyncio.gather(
+        asyncio.to_thread(measured, auth_store.account_summary, user.openid),
+        asyncio.to_thread(measured, generation_history, user),
     )
-    return {
+    response = JSONResponse({
         "user": {"id": user.id, "openid_masked": f"***{user.openid[-4:]}", "status": user.status},
         **summary,
         "generation_records": records,
         "generation_credit_cost": 1,
+        "base_price_cent": BASE_PRICE_CENT,
         "packages": PAYMENT_PACKAGES,
-    }
+    })
+    response.headers["Server-Timing"] = f"account_db;dur={summary_ms:.1f}, history_scan;dur={history_ms:.1f}"
+    logger.info(
+        "account_api user_id=%s account_db_ms=%.1f history_scan_ms=%.1f records=%s",
+        user.id, summary_ms, history_ms, len(records),
+    )
+    return response
 
 
 def public_job_error(exc: Exception) -> str:

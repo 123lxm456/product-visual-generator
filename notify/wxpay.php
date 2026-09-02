@@ -38,6 +38,7 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST') {
     notify_failure('仅支持 POST 请求', 405);
 }
 
+payment_timing_start('notify-' . bin2hex(random_bytes(8)));
 try {
     $autoload = composer_autoload_path();
     require_once $autoload;
@@ -64,6 +65,7 @@ try {
     if (!$verified) {
         notify_failure('回调签名验证失败');
     }
+    payment_timing_mark('notify_verify');
 
     $notification = json_decode($body, true, 512, JSON_THROW_ON_ERROR);
     if (($notification['event_type'] ?? '') !== 'TRANSACTION.SUCCESS') {
@@ -83,6 +85,7 @@ try {
         (string)($resource['associated_data'] ?? '')
     );
     $payment = json_decode($plaintext, true, 512, JSON_THROW_ON_ERROR);
+    payment_timing_mark('notify_decrypt');
     if (($payment['trade_state'] ?? '') !== 'SUCCESS') {
         json_response(['code' => 'SUCCESS', 'message' => '成功']);
     }
@@ -109,6 +112,7 @@ try {
         $pdo->rollBack();
         notify_failure('订单不存在');
     }
+    payment_timing_mark('notify_order_lookup');
     if (in_array(($order['order_status'] ?? ''), ['paid', 'processing', 'consumed'], true)) {
         $pdo->commit();
         json_response(['code' => 'SUCCESS', 'message' => '成功']);
@@ -117,11 +121,19 @@ try {
         $pdo->rollBack();
         notify_failure('订单支付信息不匹配');
     }
-    // New orders carry an immutable package snapshot. Orders created before
-    // this deployment keep their historical one-cent-per-use entitlement.
-    $purchasedUses = $order['credits'] === null ? (int)$order['total_fee'] : (int)$order['credits'];
-    $packageId = $order['package_id'] === null ? 'legacy' : (string)$order['package_id'];
-    if ($purchasedUses < 1 || $paidAmount < 1 || $paidAmount % $purchasedUses !== 0) {
+    // Only orders created from the current server-side package table may be
+    // credited. A pending legacy one-cent order must not become a usable
+    // credit after the base-price change.
+    if ($order['credits'] === null || $order['package_id'] === null) {
+        $pdo->rollBack();
+        notify_failure('订单缺少有效的套餐快照');
+    }
+    $purchasedUses = (int)$order['credits'];
+    $packageId = (string)$order['package_id'];
+    $currentPackage = payment_package($packageId);
+    if ($currentPackage === null || (int)$currentPackage['uses'] !== $purchasedUses ||
+        (int)$currentPackage['amount_cent'] !== $paidAmount || $purchasedUses < 1 ||
+        $paidAmount < 1 || $paidAmount % $purchasedUses !== 0) {
         $pdo->rollBack();
         notify_failure('订单套餐快照无效');
     }
@@ -171,6 +183,7 @@ try {
         throw new RuntimeException('用户充值余额更新失败');
     }
     $pdo->commit();
+    payment_timing_mark('notify_credit_commit');
     json_response(['code' => 'SUCCESS', 'message' => '成功']);
 } catch (Throwable $error) {
     if (isset($pdo) && $pdo instanceof PDO && $pdo->inTransaction()) {
