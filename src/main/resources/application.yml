@@ -1,0 +1,76 @@
+server:
+  address: ${SERVER_ADDRESS:127.0.0.1}
+  port: ${PORT:8080}
+  shutdown: graceful
+  servlet:
+    session:
+      timeout: 30m
+      cookie:
+        http-only: true
+        same-site: lax
+        secure: ${COOKIE_SECURE:false}
+spring:
+  application:
+    name: product-visual-generator
+  datasource:
+    url: ${DB_URL:jdbc:h2:file:./var/visual;MODE=MySQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_ON_EXIT=FALSE}
+    username: ${DB_USER:sa}
+    password: ${DB_PASSWORD:}
+    hikari:
+      maximum-pool-size: 16
+      connection-timeout: 5000
+  servlet:
+    multipart:
+      max-file-size: 20MB
+      max-request-size: 61MB
+  jackson:
+    property-naming-strategy: SNAKE_CASE
+  threads:
+    virtual:
+      enabled: true
+  mvc:
+    async:
+      request-timeout: 300000
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health
+  endpoint:
+    health:
+      show-details: never
+logging:
+  level:
+    root: INFO
+    org.springframework: INFO
+app:
+  development: ${APP_DEVELOPMENT:true}
+  mock-ai: ${AI_MOCK:true}
+  payment-required: ${PAYMENT_REQUIRED:false}
+  output-root: ${APP_OUTPUT_ROOT:outputs/java}
+  public-url: ${APP_PUBLIC_URL:http://localhost:8080}
+  admin-username: ${ADMIN_USERNAME:admin}
+  admin-password-hash: ${ADMIN_PASSWORD_HASH:}
+  transfer-secret: ${DOWNLOAD_TRANSFER_SECRET:}
+  workers: ${JOB_WORKERS:2}
+  queue-capacity: ${JOB_QUEUE_CAPACITY:100}
+  per-user-limit: ${JOB_USER_LIMIT:5}
+  job-timeout-seconds: ${JOB_TIMEOUT_SECONDS:3600}
+  ai-parallelism: ${AI_PARALLELISM:5}
+  ai-attempts: 3
+  semantic-attempts: 2
+  ai-timeout-seconds: 120
+  vision-url: ${QWEN_BASE_URL:https://dashscope.aliyuncs.com/compatible-mode/v1}
+  vision-key: ${QWEN_API_KEY:}
+  vision-model: ${QWEN_MODEL:qwen-vl-max}
+  image-url: ${IMAGE2_BASE_URL:https://api.openai.com/v1}
+  image-key: ${IMAGE2_API_KEY:}
+  image-model: ${IMAGE2_MODEL:gpt-image-1}
+  wechat-app-id: ${WECHAT_APP_ID:}
+  wechat-secret: ${WECHAT_APP_SECRET:}
+  merchant-id: ${WX_MCH_ID:}
+  merchant-serial: ${WX_MCH_SERIAL_NO:}
+  merchant-key: ${WX_PRIVATE_KEY_PATH:cert/apiclient_key.pem}
+  platform-key: ${WX_PLATFORM_PUBLIC_KEY_PATH:cert/pub_key.pem}
+  platform-key-id: ${WX_PLATFORM_PUBLIC_KEY_ID:}
+  api-v3-key: ${WX_API_V3_KEY:}

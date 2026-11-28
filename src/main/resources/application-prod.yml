@@ -1,0 +1,16 @@
+server:
+  servlet:
+    session:
+      cookie:
+        secure: true
+app:
+  development: false
+  mock-ai: false
+  payment-required: true
+spring:
+  datasource:
+    url: ${DB_URL}
+    username: ${DB_USER}
+    password: ${DB_PASSWORD}
+    hikari:
+      connection-init-sql: SET time_zone = '+00:00'

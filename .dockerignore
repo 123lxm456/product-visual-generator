@@ -1,0 +1,9 @@
+.git
+.agents
+.codex
+.env*
+cert
+outputs
+var
+target
+README.md

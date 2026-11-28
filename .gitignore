@@ -1,58 +1,22 @@
-# Secrets and local configuration
+# Secrets and preserved business data
 .env
 .env.*
 !.env.example
-cert/*.pem
-
-# Dependency environments
-.venv/
-venv/
-vendor/
-
-# Python caches and test artifacts
-__pycache__/
-*.py[cod]
-.pytest_cache/
-.hypothesis/
-.tox/
-.mypy_cache/
-.ruff_cache/
-.cache/
-.coverage
-htmlcov/
-
-# Editors and operating-system metadata
-.vscode/
-.idea/
-.DS_Store
-Thumbs.db
-*~
-*.swp
-
-# Runtime data, generated assets and logs
-outputs/
-output/
+cert/
 var/
-tmp/
-work/
-logs/
-.analysis-cache/
-*.zip
+outputs/
+# Local agent configuration
+.agents/
+.codex/
+# Build tools and generated output
+target/
 *.log
 *.pid
-*.sqlite
-*.sqlite3
-
-# Temporary files created by atomic writes
 *.tmp
 *.part
-uploads/
-user_uploads/
-*.db
-*.7z
-*.rar
-*.onnx
-*.pt
-*.pth
-*.ckpt
-*.safetensors
+# Editors
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db
